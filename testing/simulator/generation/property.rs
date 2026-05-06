@@ -12,7 +12,7 @@ use sql_generation::{
     generation::{Arbitrary, ArbitraryFrom, GenerationContext, pick, pick_index},
     model::{
         query::{
-            Create, Delete, Drop, Insert, Select,
+            Create, Delete, Drop, Insert, Select as SqlSelect,
             alter_table::{AlterTable, AlterTableType},
             predicate::Predicate,
             select::{CompoundOperator, CompoundSelect, ResultColumn, SelectBody, SelectInner},
@@ -31,7 +31,7 @@ use crate::{
     generation::{Shadow, WeightedDistribution, query::QueryDistribution},
     model::{
         Query, QueryCapabilities, QueryDiscriminants, ReleaseSavepoint, ResultSet,
-        RollbackToSavepoint, Savepoint,
+        RollbackToSavepoint, Savepoint, Select,
         interactions::{
             Assertion, Interaction, InteractionBuilder, InteractionType, PropertyMetadata,
         },
@@ -1034,7 +1034,7 @@ impl Property {
                     Predicate::is(predicate.clone(), Predicate::null()),
                 ]);
 
-                let select_tlp = Select {
+                let select_tlp = Select::new(SqlSelect {
                     body: SelectBody {
                         select: Box::new(SelectInner {
                             distinctness: select.body.select.distinctness,
@@ -1067,7 +1067,7 @@ impl Property {
                         ],
                     },
                     limit: None,
-                };
+                });
 
                 let select = InteractionType::Query(Query::Select(select.clone()));
                 let select_tlp = InteractionType::Query(Query::Select(select_tlp));

@@ -4,10 +4,10 @@ use anyhow::Context;
 use bitflags::bitflags;
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
-use sql_generation::model::query::select::SelectTable;
+use sql_generation::model::query::{predicate::Predicate, select::SelectTable};
 use sql_generation::model::{
     query::{
-        Create, CreateIndex, Delete, Drop, DropIndex, Insert, Select,
+        Create, CreateIndex, Delete, Drop, DropIndex, Insert, Select as SqlSelect,
         alter_table::{AlterTable, AlterTableType},
         pragma::Pragma,
         select::{CompoundOperator, FromClause, ResultColumn, SelectInner},
@@ -18,7 +18,10 @@ use sql_generation::model::{
 };
 use turso_core::Value;
 use turso_core::turso_assert_eq;
-use turso_parser::ast::Distinctness;
+use turso_parser::ast::{
+    self, Distinctness,
+    fmt::{BlankContext, ToTokens},
+};
 
 use crate::runner::env::TransactionMode;
 use crate::{generation::Shadow, runner::env::ShadowTablesMut};
@@ -255,6 +258,80 @@ pub struct ReleaseSavepoint {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Select {
+    pub inner: SqlSelect,
+    pub indexed_by: Option<String>,
+}
+
+impl Select {
+    pub fn new(inner: SqlSelect) -> Self {
+        Self {
+            inner,
+            indexed_by: None,
+        }
+    }
+
+    pub fn indexed_by(mut self, index_name: String) -> Self {
+        self.indexed_by = Some(index_name);
+        self
+    }
+
+    pub fn simple(table: String, where_clause: Predicate) -> Self {
+        Self::new(SqlSelect::simple(table, where_clause))
+    }
+
+    pub fn expr(expr: Predicate) -> Self {
+        Self::new(SqlSelect::expr(expr))
+    }
+
+    pub fn single(
+        table: String,
+        result_columns: Vec<ResultColumn>,
+        where_clause: Predicate,
+        limit: Option<usize>,
+        distinct: Distinctness,
+    ) -> Self {
+        Self::new(SqlSelect::single(
+            table,
+            result_columns,
+            where_clause,
+            limit,
+            distinct,
+        ))
+    }
+
+    pub fn compound(left: Select, right: Select, operator: CompoundOperator) -> Self {
+        assert!(
+            right.indexed_by.is_none(),
+            "right-hand INDEXED BY in compound select is not representable"
+        );
+        let indexed_by = left.indexed_by.clone();
+        Self {
+            inner: SqlSelect::compound(left.inner, right.inner, operator),
+            indexed_by,
+        }
+    }
+
+    pub fn dependencies(&self) -> IndexSet<String> {
+        self.inner.dependencies()
+    }
+}
+
+impl std::ops::Deref for Select {
+    type Target = SqlSelect;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Select {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 impl Display for Savepoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SAVEPOINT {}", self.name)
@@ -271,6 +348,35 @@ impl Display for ReleaseSavepoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "RELEASE {}", self.name)
     }
+}
+
+impl Display for Select {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(index_name) = &self.indexed_by else {
+            return write!(f, "{}", self.inner);
+        };
+
+        let mut select = self.inner.to_sql_ast();
+        apply_indexed_by(&mut select, index_name);
+        select.displayer(&BlankContext).fmt(f)
+    }
+}
+
+fn apply_indexed_by(select: &mut ast::Select, index_name: &str) {
+    let index_name = index_name
+        .rsplit_once('.')
+        .map(|(_, name)| name)
+        .unwrap_or(index_name);
+    let ast::OneSelect::Select {
+        from: Some(from), ..
+    } = &mut select.body.select
+    else {
+        unreachable!("INDEXED BY requires a table-backed select")
+    };
+    let ast::SelectTable::Table(_, _, indexed) = from.select.as_mut() else {
+        unreachable!("INDEXED BY requires a table-backed select")
+    };
+    *indexed = Some(ast::Indexed::IndexedBy(ast::Name::from_string(index_name)));
 }
 
 // This type represents the potential queries on the database.
@@ -986,7 +1092,7 @@ impl Shadow for SelectInner {
     }
 }
 
-impl Shadow for Select {
+impl Shadow for SqlSelect {
     type Result = anyhow::Result<Vec<Vec<SimValue>>>;
 
     fn shadow(&self, env: &mut ShadowTablesMut) -> Self::Result {
@@ -1014,6 +1120,14 @@ impl Shadow for Select {
         }
 
         Ok(rows)
+    }
+}
+
+impl Shadow for Select {
+    type Result = anyhow::Result<Vec<Vec<SimValue>>>;
+
+    fn shadow(&self, env: &mut ShadowTablesMut) -> Self::Result {
+        self.inner.shadow(env)
     }
 }
 

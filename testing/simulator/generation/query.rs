@@ -1,6 +1,6 @@
 use crate::{
     generation::WeightedDistribution,
-    model::{Query, QueryDiscriminants, metrics::Remaining},
+    model::{Query, QueryDiscriminants, Select, metrics::Remaining},
 };
 use rand::{
     Rng,
@@ -8,17 +8,24 @@ use rand::{
     seq::IndexedRandom,
 };
 use sql_generation::{
-    generation::{Arbitrary, ArbitraryFrom, GenerationContext, query::SelectFree},
+    generation::{Arbitrary, ArbitraryFrom, GenerationContext, pick, query::SelectFree},
     model::{
         query::{
-            Create, CreateIndex, Delete, DropIndex, Insert, Select,
+            Create, CreateIndex, Delete, DropIndex, Insert, Select as SqlSelect,
             alter_table::AlterTable,
             pragma::{Pragma, VacuumMode},
+            predicate::Predicate,
             update::Update,
         },
         table::Table,
     },
 };
+
+impl Arbitrary for Select {
+    fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, env: &C) -> Self {
+        Self::new(SqlSelect::arbitrary(rng, env))
+    }
+}
 
 fn random_create<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationContext) -> Query {
     let mut create = Create::arbitrary(rng, conn_ctx);
@@ -33,12 +40,40 @@ fn random_create<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationC
 }
 
 fn random_select<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationContext) -> Query {
+    if let Some(select) = random_attached_indexed_by_select(rng, conn_ctx) {
+        return select;
+    }
+
     if !conn_ctx.tables().is_empty() && rng.random_bool(0.7) {
         Query::Select(Select::arbitrary(rng, conn_ctx))
     } else {
         // Random expression
-        Query::Select(SelectFree::arbitrary(rng, conn_ctx).0)
+        Query::Select(Select::new(SelectFree::arbitrary(rng, conn_ctx).0))
     }
+}
+
+fn random_attached_indexed_by_select<R: rand::Rng + ?Sized>(
+    rng: &mut R,
+    conn_ctx: &impl GenerationContext,
+) -> Option<Query> {
+    let tables = conn_ctx
+        .tables()
+        .iter()
+        .filter(|table| table.name.contains('.') && !table.indexes.is_empty())
+        .collect::<Vec<_>>();
+    if tables.is_empty() {
+        return None;
+    }
+    if !rng.random_bool(0.1) {
+        return None;
+    }
+
+    let table = pick(&tables, rng);
+    let index = pick(&table.indexes, rng);
+    Some(Query::Select(
+        Select::simple(table.name.clone(), Predicate::false_())
+            .indexed_by(index.index_name.clone()),
+    ))
 }
 
 fn random_insert<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationContext) -> Query {
