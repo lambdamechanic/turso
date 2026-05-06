@@ -11,7 +11,7 @@ use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sql_generation::generation::{
-    InsertOpts, LargeTableOpts, Opts, QueryOpts, SelectOpts, TableOpts, UpdateOpts,
+    AlterTableOpts, InsertOpts, LargeTableOpts, Opts, QueryOpts, SelectOpts, TableOpts, UpdateOpts,
 };
 use strum::EnumString;
 
@@ -186,6 +186,61 @@ impl Profile {
         profile
     }
 
+    /// Profile that biases normal query generation toward indexed ALTER COLUMN.
+    pub fn alter_column_affinity_index() -> Self {
+        let profile = Profile {
+            max_connections: 1,
+            io: IOProfile {
+                fault: FaultProfile {
+                    enable: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            query: QueryProfile {
+                gen_opts: Opts {
+                    table: TableOpts {
+                        large_table: LargeTableOpts {
+                            enable: false,
+                            large_table_prob: 0.0,
+                            ..Default::default()
+                        },
+                        rowid_alias_prob: 1.0,
+                        column_range: 3..6,
+                    },
+                    query: QueryOpts {
+                        select: SelectOpts {
+                            free_expr_size: 1,
+                            ..Default::default()
+                        },
+                        insert: InsertOpts {
+                            min_rows: NonZeroU32::new(1).unwrap(),
+                            max_rows: NonZeroU32::new(2).unwrap(),
+                            upsert_prob: 0.0,
+                        },
+                        alter_table: AlterTableOpts { alter_column: true },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                check_after_dml: false,
+                select_weight: 1,
+                create_table_weight: 5,
+                create_index_weight: 35,
+                insert_weight: 40,
+                update_weight: 0,
+                delete_weight: 30,
+                drop_table_weight: 0,
+                alter_table_weight: 35,
+                drop_index: 0,
+                pragma_weight: 0,
+            },
+            ..Default::default()
+        };
+        profile.validate().unwrap();
+        profile
+    }
+
     pub fn faultless() -> Self {
         let profile = Profile {
             io: IOProfile {
@@ -235,6 +290,7 @@ impl Profile {
             ProfileType::SimpleMvcc => Self::simple_mvcc(),
             ProfileType::WriteStress => Self::write_stress(),
             ProfileType::SavepointStress => Self::savepoint_stress(),
+            ProfileType::AlterColumnAffinityIndex => Self::alter_column_affinity_index(),
             ProfileType::Custom(path) => {
                 Self::parse(path).with_context(|| "failed to parse JSON profile")?
             }
@@ -277,6 +333,7 @@ pub enum ProfileType {
     SimpleMvcc,
     WriteStress,
     SavepointStress,
+    AlterColumnAffinityIndex,
     #[strum(disabled)]
     Custom(PathBuf),
 }

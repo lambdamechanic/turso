@@ -772,27 +772,64 @@ const ALTER_TABLE_NO_ALTER_COL_NO_DROP: &[AlterTableTypeDiscriminants] = &[
     AlterTableTypeDiscriminants::RenameColumn,
 ];
 
-fn get_column_diff(table: &Table) -> IndexSet<&str> {
-    let mut undropable: IndexSet<&str> = table
+fn protected_columns(table: &Table) -> IndexSet<&str> {
+    table
+        .columns
+        .iter()
+        .filter(|c| c.has_unique_or_pk())
+        .map(|c| c.name.as_str())
+        .collect()
+}
+
+fn indexed_columns(table: &Table) -> IndexSet<&str> {
+    table
         .indexes
         .iter()
         .flat_map(|idx| idx.columns.iter().map(|(name, _)| name.as_str()))
-        .collect();
+        .collect()
+}
 
-    undropable.extend(
-        table
-            .columns
-            .iter()
-            .filter(|c| c.has_unique_or_pk())
-            .map(|c| c.name.as_str()),
-    );
-
+fn get_alterable_columns(table: &Table) -> IndexSet<&str> {
+    let protected = protected_columns(table);
     table
         .columns
         .iter()
         .map(|c| c.name.as_str())
-        .filter(|name| !undropable.contains(name))
+        .filter(|name| !protected.contains(name))
         .collect()
+}
+
+fn get_indexed_alterable_columns(table: &Table) -> IndexSet<&str> {
+    let indexed = indexed_columns(table);
+    get_alterable_columns(table)
+        .into_iter()
+        .filter(|name| indexed.contains(name))
+        .collect()
+}
+
+fn get_droppable_columns(table: &Table) -> IndexSet<&str> {
+    let mut protected = protected_columns(table);
+    protected.extend(indexed_columns(table));
+    table
+        .columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|name| !protected.contains(name))
+        .collect()
+}
+
+fn different_column_type<R: Rng + ?Sized>(rng: &mut R, old: ColumnType) -> ColumnType {
+    let column_types = [
+        ColumnType::Integer,
+        ColumnType::Float,
+        ColumnType::Text,
+        ColumnType::Blob,
+    ]
+    .into_iter()
+    .filter(|column_type| *column_type != old)
+    .collect::<Vec<_>>();
+
+    *pick(&column_types, rng)
 }
 
 impl ArbitraryFrom<(&Table, &[AlterTableTypeDiscriminants])> for AlterTableType {
@@ -818,10 +855,10 @@ impl ArbitraryFrom<(&Table, &[AlterTableTypeDiscriminants])> for AlterTableType 
             AlterTableTypeDiscriminants::AlterColumn => {
                 use turso_parser::ast::ColumnConstraint;
 
-                let col_diff = get_column_diff(table);
+                let alterable_columns = get_alterable_columns(table);
 
-                if col_diff.is_empty() {
-                    // Generate a DropColumn if we can drop a column
+                if alterable_columns.is_empty() {
+                    // Generate another ALTER TABLE operation if all columns are protected.
                     return AlterTableType::arbitrary_from(
                         rng,
                         context,
@@ -836,13 +873,29 @@ impl ArbitraryFrom<(&Table, &[AlterTableTypeDiscriminants])> for AlterTableType 
                     );
                 }
 
-                let col_idx = pick_index(col_diff.len(), rng);
-                let col_name = col_diff.get_index(col_idx).unwrap();
+                let indexed_alterable_columns = get_indexed_alterable_columns(table);
+                let candidate_columns =
+                    if !indexed_alterable_columns.is_empty() && rng.random_bool(0.75) {
+                        indexed_alterable_columns
+                    } else {
+                        alterable_columns
+                    };
+
+                let col_idx = pick_index(candidate_columns.len(), rng);
+                let col_name = candidate_columns.get_index(col_idx).unwrap();
+                let old_column = table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == *col_name)
+                    .expect("selected ALTER COLUMN target should exist");
 
                 let mut column = Column::arbitrary(rng, context);
                 column
                     .constraints
                     .retain(|c| !matches!(c, ColumnConstraint::Unique(_)));
+                if column.column_type == old_column.column_type || rng.random_bool(0.75) {
+                    column.column_type = different_column_type(rng, old_column.column_type);
+                }
 
                 AlterTableType::AlterColumn {
                     old: col_name.to_string(),
@@ -854,10 +907,10 @@ impl ArbitraryFrom<(&Table, &[AlterTableTypeDiscriminants])> for AlterTableType 
                 new: Name::arbitrary(rng, context).0,
             },
             AlterTableTypeDiscriminants::DropColumn => {
-                let col_diff = get_column_diff(table);
+                let droppable_columns = get_droppable_columns(table);
 
-                if col_diff.is_empty() {
-                    // Generate a DropColumn if we can drop a column
+                if droppable_columns.is_empty() {
+                    // Generate another ALTER TABLE operation if no columns are safe to drop.
                     return AlterTableType::arbitrary_from(
                         rng,
                         context,
@@ -872,8 +925,8 @@ impl ArbitraryFrom<(&Table, &[AlterTableTypeDiscriminants])> for AlterTableType 
                     );
                 }
 
-                let col_idx = pick_index(col_diff.len(), rng);
-                let col_name = col_diff.get_index(col_idx).unwrap();
+                let col_idx = pick_index(droppable_columns.len(), rng);
+                let col_name = droppable_columns.get_index(col_idx).unwrap();
 
                 AlterTableType::DropColumn {
                     column_name: col_name.to_string(),
@@ -885,7 +938,19 @@ impl ArbitraryFrom<(&Table, &[AlterTableTypeDiscriminants])> for AlterTableType 
 
 impl Arbitrary for AlterTable {
     fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, context: &C) -> Self {
-        let table = pick(context.tables(), rng);
+        let indexed_alterable_tables = context
+            .tables()
+            .iter()
+            .filter(|table| !get_indexed_alterable_columns(table).is_empty())
+            .collect::<Vec<_>>();
+        let table = if context.opts().query.alter_table.alter_column
+            && !indexed_alterable_tables.is_empty()
+            && rng.random_bool(0.75)
+        {
+            *pick(&indexed_alterable_tables, rng)
+        } else {
+            pick(context.tables(), rng)
+        };
         let choices = match (
             table.columns.len() > 1,
             context.opts().query.alter_table.alter_column,

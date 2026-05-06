@@ -122,7 +122,7 @@ impl Display for Column {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ColumnType {
     Integer,
     Float,

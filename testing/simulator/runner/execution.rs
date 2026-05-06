@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use rand::Rng;
+use sql_generation::model::query::alter_table::AlterTableType;
 use sql_generation::model::table::SimValue;
 use tracing::instrument;
 use turso_core::{Connection, LimboError, Result, Value};
@@ -248,7 +249,11 @@ pub fn execute_interaction_turso(
 
             stack.push(results);
             // TODO: skip integrity check with mvcc
-            if !env.profile.mvcc && env.rng.random_ratio(1, 10) {
+            let must_check_integrity = matches!(query, Query::AlterTable(alter_table) if matches!(
+                &alter_table.alter_table_type,
+                AlterTableType::AlterColumn { .. }
+            ));
+            if !env.profile.mvcc && (must_check_integrity || env.rng.random_ratio(1, 10)) {
                 let SimConnection::LimboConnection(conn) = &mut env.connections[connection_index]
                 else {
                     unreachable!()
