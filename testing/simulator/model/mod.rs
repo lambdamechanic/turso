@@ -278,6 +278,10 @@ impl Display for ReleaseSavepoint {
 #[strum_discriminants(derive(Serialize, Deserialize))]
 pub enum Query {
     Create(Create),
+    CreateMaterializedView {
+        view: String,
+        select: Select,
+    },
     Select(Select),
     Insert(Insert),
     Delete(Delete),
@@ -293,6 +297,9 @@ pub enum Query {
     RollbackToSavepoint(RollbackToSavepoint),
     ReleaseSavepoint(ReleaseSavepoint),
     Pragma(Pragma),
+    Vacuum {
+        dependencies: Vec<String>,
+    },
     /// Placeholder query that still needs to be generated
     Placeholder,
 }
@@ -324,6 +331,11 @@ impl Query {
         match self {
             Query::Select(select) => select.dependencies(),
             Query::Create(_) => IndexSet::new(),
+            Query::CreateMaterializedView { view, select } => {
+                let mut deps = select.dependencies();
+                deps.insert(view.clone());
+                deps
+            }
             Query::Insert(Insert::Select { table, .. })
             | Query::Insert(Insert::Values { table, .. })
             | Query::Delete(Delete { table, .. })
@@ -340,6 +352,7 @@ impl Query {
             | Query::DropIndex(DropIndex {
                 table_name: table, ..
             }) => IndexSet::from_iter([table.clone()]),
+            Query::Vacuum { dependencies } => IndexSet::from_iter(dependencies.clone()),
             Query::Begin(_)
             | Query::Commit(_)
             | Query::Rollback(_)
@@ -353,6 +366,11 @@ impl Query {
     pub fn uses(&self) -> Vec<String> {
         match self {
             Query::Create(Create { table }) => vec![table.name.clone()],
+            Query::CreateMaterializedView { view, select } => {
+                let mut uses = select.dependencies().into_iter().collect::<Vec<_>>();
+                uses.push(view.clone());
+                uses
+            }
             Query::Select(select) => select.dependencies().into_iter().collect(),
             Query::Insert(Insert::Select { table, .. })
             | Query::Insert(Insert::Values { table, .. })
@@ -374,6 +392,7 @@ impl Query {
             Query::Savepoint(..) | Query::RollbackToSavepoint(..) | Query::ReleaseSavepoint(..) => {
                 vec![]
             }
+            Query::Vacuum { dependencies } => dependencies.clone(),
             Query::Placeholder => vec![],
             Query::Pragma(_) => vec![],
         }
@@ -397,10 +416,12 @@ impl Query {
         matches!(
             self,
             Self::Create(..)
+                | Self::CreateMaterializedView { .. }
                 | Self::CreateIndex(..)
                 | Self::Drop(..)
                 | Self::AlterTable(..)
                 | Self::DropIndex(..)
+                | Self::Vacuum { .. }
         )
     }
 
@@ -424,6 +445,9 @@ impl Display for Query {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Create(create) => write!(f, "{create}"),
+            Self::CreateMaterializedView { view, select } => {
+                write!(f, "CREATE MATERIALIZED VIEW {view} AS {select}")
+            }
             Self::Select(select) => write!(f, "{select}"),
             Self::Insert(insert) => write!(f, "{insert}"),
             Self::Delete(delete) => write!(f, "{delete}"),
@@ -438,6 +462,7 @@ impl Display for Query {
             Self::Savepoint(savepoint) => write!(f, "{savepoint}"),
             Self::RollbackToSavepoint(rollback_to) => write!(f, "{rollback_to}"),
             Self::ReleaseSavepoint(release) => write!(f, "{release}"),
+            Self::Vacuum { .. } => write!(f, "VACUUM"),
             Self::Placeholder => Ok(()),
             Query::Pragma(pragma) => write!(f, "{pragma}"),
         }
@@ -453,6 +478,7 @@ impl Shadow for Query {
 
         match self {
             Query::Create(create) => create.shadow(env),
+            Query::CreateMaterializedView { .. } => Ok(vec![]),
             Query::Insert(insert) => insert.shadow(env),
             Query::Delete(delete) => delete.shadow(env),
             Query::Select(select) => select.shadow(env),
@@ -469,6 +495,7 @@ impl Shadow for Query {
             Query::ReleaseSavepoint(release) => release.shadow(env),
             Query::Placeholder => Ok(vec![]),
             Query::Pragma(Pragma::AutoVacuumMode(_) | Pragma::ForeignKeyList(_)) => Ok(vec![]),
+            Query::Vacuum { .. } => Ok(vec![]),
         }
     }
 }
@@ -507,6 +534,7 @@ impl From<QueryDiscriminants> for QueryCapabilities {
     fn from(value: QueryDiscriminants) -> Self {
         match value {
             QueryDiscriminants::Create => Self::CREATE,
+            QueryDiscriminants::CreateMaterializedView => Self::CREATE,
             QueryDiscriminants::Select => Self::SELECT,
             QueryDiscriminants::Insert => Self::INSERT,
             QueryDiscriminants::Delete => Self::DELETE,
@@ -515,6 +543,7 @@ impl From<QueryDiscriminants> for QueryCapabilities {
             QueryDiscriminants::CreateIndex => Self::CREATE_INDEX,
             QueryDiscriminants::AlterTable => Self::ALTER_TABLE,
             QueryDiscriminants::DropIndex => Self::DROP_INDEX,
+            QueryDiscriminants::Vacuum => Self::NONE,
             QueryDiscriminants::Begin
             | QueryDiscriminants::Commit
             | QueryDiscriminants::Rollback

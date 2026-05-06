@@ -48,6 +48,14 @@ fn enable_mvcc_on_attached_dbs(io: &Arc<dyn SimIO>, aux_paths: impl Iterator<Ite
     }
 }
 
+pub(crate) fn simulator_database_opts(opts: &SimulatorOpts) -> turso_core::DatabaseOpts {
+    turso_core::DatabaseOpts::new()
+        .with_views(opts.experimental_views)
+        .with_autovacuum(true)
+        .with_vacuum(opts.experimental_vacuum)
+        .with_attach(true)
+}
+
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum SimulationType {
     Default,
@@ -1008,9 +1016,7 @@ impl SimulatorEnv {
             io.clone(),
             db_path.to_str().unwrap(),
             turso_core::OpenFlags::default(),
-            turso_core::DatabaseOpts::new()
-                .with_autovacuum(true)
-                .with_attach(true),
+            simulator_database_opts(&self.opts),
             None,
         ) {
             Ok(db) => db,
@@ -1112,6 +1118,8 @@ impl SimulatorEnv {
             max_time_simulation: cli_opts.maximum_time,
             disable_reopen_database: cli_opts.disable_reopen_database,
             disable_integrity_check: cli_opts.disable_integrity_check,
+            experimental_views: cli_opts.experimental_views,
+            experimental_vacuum: cli_opts.experimental_vacuum,
             cache_size: profile.cache_size_pages.unwrap_or(DEFAULT_CACHE_SIZE),
         };
 
@@ -1203,9 +1211,7 @@ impl SimulatorEnv {
             io.clone(),
             db_path.to_str().unwrap(),
             turso_core::OpenFlags::default(),
-            turso_core::DatabaseOpts::new()
-                .with_autovacuum(true)
-                .with_attach(true),
+            simulator_database_opts(&opts),
             None,
         ) {
             Ok(db) => db,
@@ -1447,6 +1453,8 @@ pub(crate) struct SimulatorOpts {
     pub(crate) disable_faulty_query: bool,
     pub(crate) disable_reopen_database: bool,
     pub(crate) disable_integrity_check: bool,
+    pub(crate) experimental_views: bool,
+    pub(crate) experimental_vacuum: bool,
 
     pub(crate) max_interactions: u32,
     pub(crate) page_size: usize,
