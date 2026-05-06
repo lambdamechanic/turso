@@ -19,7 +19,7 @@ use sql_generation::{
             transaction::{Begin, Commit, Rollback},
             update::{SetValue, Update},
         },
-        table::{ColumnType, SimValue, Table},
+        table::{ColumnType, Name, SimValue, Table},
     },
 };
 use strum::IntoEnumIterator;
@@ -30,8 +30,8 @@ use crate::{
     common::print_diff,
     generation::{Shadow, WeightedDistribution, query::QueryDistribution},
     model::{
-        Query, QueryCapabilities, QueryDiscriminants, ReleaseSavepoint, ResultSet,
-        RollbackToSavepoint, Savepoint,
+        CreateMaterializedView, Insert as SimInsert, Query, QueryCapabilities, QueryDiscriminants,
+        ReleaseSavepoint, ResultSet, RollbackToSavepoint, Savepoint,
         interactions::{
             Assertion, Interaction, InteractionBuilder, InteractionType, PropertyMetadata,
         },
@@ -164,18 +164,23 @@ impl Property {
                         .unwrap();
                     let query = Query::arbitrary_from(rng, ctx, query_distr);
                     match &query {
-                        Query::Insert(Insert::Values {
-                            table: t, values, ..
-                        }) if *t == table_name
-                            && values.iter().any(|v| predicate.test(v, table)) =>
+                        Query::Insert(insert)
+                            if matches!(
+                                &insert.statement,
+                                Insert::Values { table: t, values, .. }
+                                    if *t == table_name
+                                        && values.iter().any(|v| predicate.test(v, table))
+                            ) =>
                         {
                             // A row that holds for the predicate will not be inserted.
                             None
                         }
-                        Query::Insert(Insert::Select {
-                            table: t,
-                            select: _,
-                        }) if t == &table.name => {
+                        Query::Insert(insert)
+                            if matches!(
+                                &insert.statement,
+                                Insert::Select { table: t, .. } if t == &table.name
+                            ) =>
+                        {
                             // A row that holds for the predicate will not be inserted.
                             None
                         }
@@ -248,7 +253,8 @@ impl Property {
             | Property::UnionAllPreservesCardinality { .. }
             | Property::ReadYourUpdatesBack { .. }
             | Property::TableHasExpectedContent { .. }
-            | Property::AllTableHaveExpectedContent { .. } => {
+            | Property::AllTableHaveExpectedContent { .. }
+            | Property::MaterializedViewInsertOrReplace { .. } => {
                 unreachable!("No extensional queries")
             }
         }
@@ -549,7 +555,7 @@ impl Property {
                 let mut interactions = Vec::new();
                 interactions.push(InteractionBuilder::with_interaction(assumption));
                 interactions.push(InteractionBuilder::with_interaction(
-                    InteractionType::Query(Query::Insert(insert.clone())),
+                    InteractionType::Query(Query::Insert(insert.clone().into())),
                 ));
                 interactions.extend(queries.clone().into_iter().map(|q| {
                     let mut builder =
@@ -1206,6 +1212,16 @@ impl Property {
                 .into_iter()
                 .map(|query| InteractionBuilder::with_interaction(InteractionType::Query(query)))
                 .collect(),
+            Property::MaterializedViewInsertOrReplace {
+                create_view,
+                insert,
+            } => vec![
+                Query::CreateMaterializedView(create_view.clone()),
+                Query::Insert(insert.clone()),
+            ]
+            .into_iter()
+            .map(|query| InteractionBuilder::with_interaction(InteractionType::Query(query)))
+            .collect(),
             Property::SavepointRollback {
                 queries, tables, ..
             } => {
@@ -1305,11 +1321,14 @@ fn random_main_table_insert<R: rand::Rng + ?Sized>(
         })
         .collect();
 
-    Query::Insert(Insert::Values {
-        table: table.name.clone(),
-        values,
-        on_conflict: None,
-    })
+    Query::Insert(
+        Insert::Values {
+            table: table.name.clone(),
+            values,
+            on_conflict: None,
+        }
+        .into(),
+    )
 }
 
 fn random_main_table_update<R: rand::Rng + ?Sized>(
@@ -1564,11 +1583,14 @@ fn property_insert_values_select<R: rand::Rng + ?Sized>(
     let row = rows[row_index].clone();
 
     // Insert the rows
-    let insert_query = Query::Insert(Insert::Values {
-        table: table.name.clone(),
-        values: rows,
-        on_conflict: None,
-    });
+    let insert_query = Query::Insert(
+        Insert::Values {
+            table: table.name.clone(),
+            values: rows,
+            on_conflict: None,
+        }
+        .into(),
+    );
 
     // Choose if we want queries to be executed in an interactive transaction
     let interactive = if !mvcc && rng.random_bool(0.5) {
@@ -1887,6 +1909,78 @@ fn property_faulty_query<R: rand::Rng + ?Sized>(
     }
 }
 
+fn main_table_integer_pk(table: &Table) -> Option<usize> {
+    if table.name.contains('.') {
+        return None;
+    }
+    table.columns.iter().position(|column| {
+        matches!(column.column_type, ColumnType::Integer) && column.is_primary_key()
+    })
+}
+
+fn materialized_view_group_by_column(table: &Table) -> Option<usize> {
+    table.columns.iter().position(|column| {
+        matches!(column.column_type, ColumnType::Text) && !column.has_unique_or_pk()
+    })
+}
+
+fn is_materialized_view_replace_candidate(table: &Table) -> bool {
+    main_table_integer_pk(table).is_some()
+        && materialized_view_group_by_column(table).is_some()
+        && !table.rows.is_empty()
+}
+
+fn property_materialized_view_insert_or_replace<R: rand::Rng + ?Sized>(
+    rng: &mut R,
+    _query_distr: &QueryDistribution,
+    ctx: &impl GenerationContext,
+    _mvcc: bool,
+) -> Property {
+    let candidates = ctx
+        .tables()
+        .iter()
+        .filter(|table| is_materialized_view_replace_candidate(table))
+        .collect::<Vec<_>>();
+    assert!(
+        !candidates.is_empty(),
+        "materialized-view INSERT OR REPLACE property requires a populated main table with INTEGER PRIMARY KEY and non-unique TEXT column"
+    );
+    let table = *pick(&candidates, rng);
+    let group_by_idx = materialized_view_group_by_column(table).unwrap();
+    let existing_row = pick(&table.rows, rng);
+
+    let mut view_name = Name::arbitrary(rng, ctx).0;
+    while ctx.tables().iter().any(|table| table.name == view_name) {
+        view_name = Name::arbitrary(rng, ctx).0;
+    }
+
+    let values = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, column)| {
+            if column.has_unique_or_pk() {
+                existing_row[col_idx].clone()
+            } else {
+                SimValue::arbitrary_from(rng, ctx, &column.column_type)
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Property::MaterializedViewInsertOrReplace {
+        create_view: CreateMaterializedView {
+            view_name,
+            table: table.name.clone(),
+            group_by_column: table.columns[group_by_idx].name.clone(),
+        },
+        insert: SimInsert::or_replace(Insert::Values {
+            table: table.name.clone(),
+            values: vec![values],
+            on_conflict: None,
+        }),
+    }
+}
+
 type PropertyGenFunc<R, G> = fn(&mut R, &QueryDistribution, &G, bool) -> Property;
 
 impl PropertyDiscriminants {
@@ -1914,6 +2008,9 @@ impl PropertyDiscriminants {
             }
             PropertyDiscriminants::FsyncNoWait => property_fsync_no_wait,
             PropertyDiscriminants::FaultyQuery => property_faulty_query,
+            PropertyDiscriminants::MaterializedViewInsertOrReplace => {
+                property_materialized_view_insert_or_replace
+            }
             PropertyDiscriminants::Queries => {
                 unreachable!("should not try to generate queries property")
             }
@@ -2033,6 +2130,20 @@ impl PropertyDiscriminants {
                     0
                 }
             }
+            PropertyDiscriminants::MaterializedViewInsertOrReplace => {
+                if env.opts.experimental_views
+                    && remaining.create > 0
+                    && remaining.insert > 0
+                    && ctx
+                        .tables()
+                        .iter()
+                        .any(is_materialized_view_replace_candidate)
+                {
+                    1
+                } else {
+                    0
+                }
+            }
             PropertyDiscriminants::Queries => {
                 unreachable!("queries property should not be generated")
             }
@@ -2074,6 +2185,9 @@ impl PropertyDiscriminants {
             PropertyDiscriminants::UnionAllPreservesCardinality => QueryCapabilities::SELECT,
             PropertyDiscriminants::FsyncNoWait => QueryCapabilities::all(),
             PropertyDiscriminants::FaultyQuery => QueryCapabilities::all(),
+            PropertyDiscriminants::MaterializedViewInsertOrReplace => {
+                QueryCapabilities::CREATE.union(QueryCapabilities::INSERT)
+            }
             PropertyDiscriminants::Queries => panic!("queries property should not be generated"),
         }
     }

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use sql_generation::model::query::{Create, Insert, Select, predicate::Predicate, update::Update};
+use sql_generation::model::query::{
+    Create, Insert as SqlInsert, Select, predicate::Predicate, update::Update,
+};
 
-use crate::model::{Query, QueryDiscriminants};
+use crate::model::{CreateMaterializedView, Insert, Query, QueryDiscriminants};
 
 /// Properties are representations of executable specifications
 /// about the database behavior.
@@ -26,7 +28,7 @@ pub enum Property {
     /// - The table `t` will not be renamed, dropped, or altered.
     InsertValuesSelect {
         /// The insert query
-        insert: Insert,
+        insert: SqlInsert,
         /// Selected row index
         row_index: usize,
         /// Additional interactions in the middle of the property
@@ -191,6 +193,10 @@ pub enum Property {
         tables: Vec<String>,
         write_kinds: Vec<QueryDiscriminants>,
     },
+    MaterializedViewInsertOrReplace {
+        create_view: CreateMaterializedView,
+        insert: Insert,
+    },
     /// Property used to subsititute a property with its queries only
     Queries {
         queries: Vec<Query>,
@@ -239,7 +245,8 @@ impl Property {
             | Property::UnionAllPreservesCardinality { .. }
             | Property::ReadYourUpdatesBack { .. }
             | Property::TableHasExpectedContent { .. }
-            | Property::AllTableHaveExpectedContent { .. } => None,
+            | Property::AllTableHaveExpectedContent { .. }
+            | Property::MaterializedViewInsertOrReplace { .. } => None,
         }
     }
 }
