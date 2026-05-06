@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sql_generation::model::query::select::SelectTable;
 use sql_generation::model::{
     query::{
-        Create, CreateIndex, Delete, Drop, DropIndex, Insert, Select,
+        Create, CreateIndex, Delete, Drop, DropIndex, Insert as SqlInsert, Select,
         alter_table::{AlterTable, AlterTableType},
         pragma::Pragma,
         select::{CompoundOperator, FromClause, ResultColumn, SelectInner},
@@ -255,6 +255,45 @@ pub struct ReleaseSavepoint {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateMaterializedView {
+    pub view_name: String,
+    pub table: String,
+    pub group_by_column: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Insert {
+    pub statement: SqlInsert,
+    pub or_replace: bool,
+}
+
+impl Insert {
+    pub fn new(statement: SqlInsert) -> Self {
+        Self {
+            statement,
+            or_replace: false,
+        }
+    }
+
+    pub fn or_replace(statement: SqlInsert) -> Self {
+        Self {
+            statement,
+            or_replace: true,
+        }
+    }
+
+    pub fn table(&self) -> &str {
+        self.statement.table()
+    }
+}
+
+impl From<SqlInsert> for Insert {
+    fn from(statement: SqlInsert) -> Self {
+        Self::new(statement)
+    }
+}
+
 impl Display for Savepoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SAVEPOINT {}", self.name)
@@ -273,11 +312,61 @@ impl Display for ReleaseSavepoint {
     }
 }
 
+impl Display for CreateMaterializedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CREATE MATERIALIZED VIEW {} AS SELECT {}, COUNT(*) AS sim_count FROM {} GROUP BY {}",
+            self.view_name, self.group_by_column, self.table, self.group_by_column
+        )
+    }
+}
+
+impl Display for Insert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.or_replace {
+            return write!(f, "{}", self.statement);
+        }
+
+        match &self.statement {
+            SqlInsert::Values {
+                table,
+                values,
+                on_conflict: None,
+            } => {
+                write!(f, "INSERT OR REPLACE INTO {table} VALUES ")?;
+                for (i, row) in values.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "(")?;
+                    for (j, value) in row.iter().enumerate() {
+                        if j != 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{value}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+            SqlInsert::Values {
+                on_conflict: Some(_),
+                ..
+            }
+            | SqlInsert::Select { .. } => {
+                unreachable!("INSERT OR REPLACE is only generated for INSERT VALUES")
+            }
+        }
+    }
+}
+
 // This type represents the potential queries on the database.
 #[derive(Debug, Clone, Serialize, Deserialize, strum::EnumDiscriminants)]
 #[strum_discriminants(derive(Serialize, Deserialize))]
 pub enum Query {
     Create(Create),
+    CreateMaterializedView(CreateMaterializedView),
     Select(Select),
     Insert(Insert),
     Delete(Delete),
@@ -313,9 +402,9 @@ impl Query {
     }
 
     #[inline]
-    pub fn unwrap_insert(self) -> Insert {
+    pub fn unwrap_insert(self) -> SqlInsert {
         match self {
-            Self::Insert(insert) => insert,
+            Self::Insert(insert) => insert.statement,
             _ => unreachable!(),
         }
     }
@@ -324,8 +413,7 @@ impl Query {
         match self {
             Query::Select(select) => select.dependencies(),
             Query::Create(_) => IndexSet::new(),
-            Query::Insert(Insert::Select { table, .. })
-            | Query::Insert(Insert::Values { table, .. })
+            Query::CreateMaterializedView(CreateMaterializedView { table, .. })
             | Query::Delete(Delete { table, .. })
             | Query::Update(Update { table, .. })
             | Query::Drop(Drop { table, .. })
@@ -340,6 +428,7 @@ impl Query {
             | Query::DropIndex(DropIndex {
                 table_name: table, ..
             }) => IndexSet::from_iter([table.clone()]),
+            Query::Insert(insert) => IndexSet::from_iter([insert.table().to_string()]),
             Query::Begin(_)
             | Query::Commit(_)
             | Query::Rollback(_)
@@ -353,10 +442,12 @@ impl Query {
     pub fn uses(&self) -> Vec<String> {
         match self {
             Query::Create(Create { table }) => vec![table.name.clone()],
+            Query::CreateMaterializedView(CreateMaterializedView {
+                view_name, table, ..
+            }) => vec![view_name.clone(), table.clone()],
             Query::Select(select) => select.dependencies().into_iter().collect(),
-            Query::Insert(Insert::Select { table, .. })
-            | Query::Insert(Insert::Values { table, .. })
-            | Query::Delete(Delete { table, .. })
+            Query::Insert(insert) => vec![insert.table().to_string()],
+            Query::Delete(Delete { table, .. })
             | Query::Update(Update { table, .. })
             | Query::Drop(Drop { table, .. })
             | Query::CreateIndex(CreateIndex {
@@ -397,6 +488,7 @@ impl Query {
         matches!(
             self,
             Self::Create(..)
+                | Self::CreateMaterializedView(..)
                 | Self::CreateIndex(..)
                 | Self::Drop(..)
                 | Self::AlterTable(..)
@@ -424,6 +516,7 @@ impl Display for Query {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Create(create) => write!(f, "{create}"),
+            Self::CreateMaterializedView(create_view) => write!(f, "{create_view}"),
             Self::Select(select) => write!(f, "{select}"),
             Self::Insert(insert) => write!(f, "{insert}"),
             Self::Delete(delete) => write!(f, "{delete}"),
@@ -453,6 +546,7 @@ impl Shadow for Query {
 
         match self {
             Query::Create(create) => create.shadow(env),
+            Query::CreateMaterializedView(create_view) => create_view.shadow(env),
             Query::Insert(insert) => insert.shadow(env),
             Query::Delete(delete) => delete.shadow(env),
             Query::Select(select) => select.shadow(env),
@@ -507,6 +601,7 @@ impl From<QueryDiscriminants> for QueryCapabilities {
     fn from(value: QueryDiscriminants) -> Self {
         match value {
             QueryDiscriminants::Create => Self::CREATE,
+            QueryDiscriminants::CreateMaterializedView => Self::CREATE,
             QueryDiscriminants::Select => Self::SELECT,
             QueryDiscriminants::Insert => Self::INSERT,
             QueryDiscriminants::Delete => Self::DELETE,
@@ -561,6 +656,31 @@ impl Shadow for Create {
                 self.table.name
             ))
         }
+    }
+}
+
+impl Shadow for CreateMaterializedView {
+    type Result = anyhow::Result<Vec<Vec<SimValue>>>;
+
+    fn shadow(&self, tables: &mut ShadowTablesMut) -> Self::Result {
+        let Some(table) = tables.iter().find(|t| t.name == self.table) else {
+            return Err(anyhow::anyhow!(
+                "Table {} does not exist. CREATE MATERIALIZED VIEW statement ignored.",
+                self.table
+            ));
+        };
+        if table
+            .columns
+            .iter()
+            .all(|column| column.name != self.group_by_column)
+        {
+            return Err(anyhow::anyhow!(
+                "Column {} does not exist in table {}",
+                self.group_by_column,
+                self.table
+            ));
+        }
+        Ok(vec![])
     }
 }
 
@@ -643,8 +763,89 @@ impl Shadow for Insert {
 
     //FIXME this doesn't handle type affinity
     fn shadow(&self, tables: &mut ShadowTablesMut) -> Self::Result {
-        match self {
-            Insert::Select { table, select } => {
+        match (&self.statement, self.or_replace) {
+            (
+                SqlInsert::Values {
+                    table,
+                    values,
+                    on_conflict: None,
+                },
+                true,
+            ) => {
+                let table_name = table.clone();
+
+                let table_pos = tables
+                    .iter()
+                    .position(|t| t.name == table_name)
+                    .ok_or_else(|| anyhow::anyhow!("Table {} does not exist", table_name))?;
+
+                let columns = tables[table_pos].columns.clone();
+                let pk_idx_opt = integer_pk_index(&columns);
+                let mut staged_rows = tables[table_pos].rows.clone();
+                let mut alloc_opt =
+                    pk_idx_opt.map(|pk_idx| RowidAllocator::new(&staged_rows, pk_idx));
+
+                enum StagedOp {
+                    Delete(Vec<SimValue>),
+                    Insert(Vec<SimValue>),
+                }
+
+                let mut staged_ops = Vec::new();
+
+                for raw_row in values {
+                    ensure_row_width(&table_name, &columns, raw_row)?;
+                    let replacement_row =
+                        if let (Some(pk_idx), Some(alloc)) = (pk_idx_opt, alloc_opt.as_mut()) {
+                            normalize_integer_pk_row(&table_name, &columns, pk_idx, alloc, raw_row)?
+                        } else {
+                            raw_row.clone()
+                        };
+
+                    let mut conflict_indices = Vec::new();
+                    for (row_idx, existing_row) in staged_rows.iter().enumerate() {
+                        let conflicts = columns.iter().enumerate().any(|(col_idx, col)| {
+                            col.has_unique_or_pk()
+                                && replacement_row[col_idx].0 != Value::Null
+                                && existing_row[col_idx] == replacement_row[col_idx]
+                        });
+                        if conflicts {
+                            conflict_indices.push(row_idx);
+                        }
+                    }
+                    conflict_indices.sort_unstable();
+                    conflict_indices.dedup();
+
+                    for row_idx in conflict_indices.into_iter().rev() {
+                        let old_row = staged_rows.remove(row_idx);
+                        staged_ops.push(StagedOp::Delete(old_row));
+                    }
+
+                    check_unique_row(&table_name, &columns, &staged_rows, &replacement_row, None)?;
+                    staged_rows.push(replacement_row.clone());
+                    staged_ops.push(StagedOp::Insert(replacement_row));
+                }
+
+                tables[table_pos].rows = staged_rows;
+                for op in staged_ops {
+                    match op {
+                        StagedOp::Delete(row) => tables.record_delete(table_name.clone(), row),
+                        StagedOp::Insert(row) => tables.record_insert(table_name.clone(), row),
+                    }
+                }
+
+                Ok(vec![])
+            }
+            (
+                SqlInsert::Values {
+                    on_conflict: Some(_),
+                    ..
+                },
+                true,
+            )
+            | (SqlInsert::Select { .. }, true) => {
+                unreachable!("INSERT OR REPLACE is only generated for INSERT VALUES")
+            }
+            (SqlInsert::Select { table, select }, false) => {
                 let table_name = table.clone();
                 let raw_rows = select.shadow(tables)?;
 
@@ -663,11 +864,14 @@ impl Shadow for Insert {
                 tables[table_pos].rows.extend(rows);
                 Ok(vec![])
             }
-            Insert::Values {
-                table,
-                values,
-                on_conflict,
-            } => {
+            (
+                SqlInsert::Values {
+                    table,
+                    values,
+                    on_conflict,
+                },
+                false,
+            ) => {
                 let table_name = table.clone();
 
                 let table_pos = tables

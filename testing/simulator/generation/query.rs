@@ -43,7 +43,7 @@ fn random_select<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationC
 
 fn random_insert<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationContext) -> Query {
     assert!(!conn_ctx.tables().is_empty());
-    Query::Insert(Insert::arbitrary(rng, conn_ctx))
+    Query::Insert(Insert::arbitrary(rng, conn_ctx).into())
 }
 
 fn random_delete<R: rand::Rng + ?Sized>(rng: &mut R, conn_ctx: &impl GenerationContext) -> Query {
@@ -150,6 +150,9 @@ impl QueryDiscriminants {
             QueryDiscriminants::CreateIndex => random_create_index,
             QueryDiscriminants::AlterTable => random_alter_table,
             QueryDiscriminants::DropIndex => random_drop_index,
+            QueryDiscriminants::CreateMaterializedView => {
+                unreachable!("targeted simulator-only queries should not be randomly generated")
+            }
             QueryDiscriminants::Begin
             | QueryDiscriminants::Commit
             | QueryDiscriminants::Rollback
@@ -168,6 +171,9 @@ impl QueryDiscriminants {
     fn weight(&self, remaining: &Remaining) -> u32 {
         match self {
             QueryDiscriminants::Create => remaining.create,
+            QueryDiscriminants::CreateMaterializedView => {
+                unreachable!("targeted simulator-only queries should not be randomly generated")
+            }
             // remaining.select / 3 is for the random_expr generation
             // have a max of 1 so that we always generate at least a non zero weight for `QueryDistribution`
             QueryDiscriminants::Select => (remaining.select + remaining.select / 3).max(1),

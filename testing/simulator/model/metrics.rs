@@ -139,6 +139,7 @@ impl InteractionStats {
             Query::Insert(_) => self.insert_count += 1,
             Query::Delete(_) => self.delete_count += 1,
             Query::Create(_) => self.create_count += 1,
+            Query::CreateMaterializedView(_) => self.create_count += 1,
             Query::Drop(_) => self.drop_count += 1,
             Query::Update(_) => self.update_count += 1,
             Query::CreateIndex(_) => self.create_index_count += 1,
