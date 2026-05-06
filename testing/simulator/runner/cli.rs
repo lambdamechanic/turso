@@ -165,6 +165,10 @@ pub struct SimulatorCLI {
     pub max_tick: Option<u64>,
     #[clap(long, help = "Enable MVCC feature")]
     pub mvcc: Option<bool>,
+    #[clap(long, help = "Enable experimental views feature")]
+    pub experimental_views: bool,
+    #[clap(long, help = "Enable experimental vacuum feature")]
+    pub experimental_vacuum: bool,
     #[clap(
         long,
         help = "Keep all database and plan files",

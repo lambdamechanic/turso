@@ -142,6 +142,9 @@ impl QueryDiscriminants {
     {
         match self {
             QueryDiscriminants::Create => random_create,
+            QueryDiscriminants::CreateMaterializedView | QueryDiscriminants::Vacuum => {
+                unreachable!("targeted simulator-only queries should not be randomly generated")
+            }
             QueryDiscriminants::Select => random_select,
             QueryDiscriminants::Insert => random_insert,
             QueryDiscriminants::Delete => random_delete,
@@ -168,6 +171,9 @@ impl QueryDiscriminants {
     fn weight(&self, remaining: &Remaining) -> u32 {
         match self {
             QueryDiscriminants::Create => remaining.create,
+            QueryDiscriminants::CreateMaterializedView | QueryDiscriminants::Vacuum => {
+                unreachable!("targeted simulator-only queries should not be randomly generated")
+            }
             // remaining.select / 3 is for the random_expr generation
             // have a max of 1 so that we always generate at least a non zero weight for `QueryDistribution`
             QueryDiscriminants::Select => (remaining.select + remaining.select / 3).max(1),

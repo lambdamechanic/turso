@@ -38,7 +38,7 @@ use crate::{
         metrics::Remaining,
         property::{InteractiveQueryInfo, Property, PropertyDiscriminants},
     },
-    runner::env::SimulatorEnv,
+    runner::env::{SimulationType, SimulatorEnv},
 };
 
 type PropertyQueryGenFunc<'a, R, G> =
@@ -248,7 +248,8 @@ impl Property {
             | Property::UnionAllPreservesCardinality { .. }
             | Property::ReadYourUpdatesBack { .. }
             | Property::TableHasExpectedContent { .. }
-            | Property::AllTableHaveExpectedContent { .. } => {
+            | Property::AllTableHaveExpectedContent { .. }
+            | Property::MaterializedViewVacuumPersistence { .. } => {
                 unreachable!("No extensional queries")
             }
         }
@@ -1201,6 +1202,50 @@ impl Property {
                 ),
                 ].into_iter().map(InteractionBuilder::with_interaction).collect()
             }
+            Property::MaterializedViewVacuumPersistence { select } => {
+                let view = format!("sim_mv_vacuum_{}", id.get());
+                let mut deps = select.dependencies().into_iter().collect::<Vec<_>>();
+                deps.push(view.clone());
+                let query = |query: Query| {
+                    InteractionBuilder::with_interaction(InteractionType::Query(query))
+                };
+
+                let source_tables = select.dependencies();
+                let assumption = InteractionType::Assumption(Assertion::new(
+                    format!(
+                        "materialized view source tables ({}) exist",
+                        source_tables.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    move |_: &Vec<ResultSet>, env: &mut SimulatorEnv| {
+                        let conn_tables = env.get_conn_tables(connection_index);
+                        if source_tables
+                            .iter()
+                            .all(|t| conn_tables.iter().any(|table| table.name == *t))
+                        {
+                            Ok(Ok(()))
+                        } else {
+                            let missing = source_tables
+                                .iter()
+                                .filter(|t| !conn_tables.iter().any(|table| table.name == **t))
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            Ok(Err(format!("missing source tables: {missing:?}")))
+                        }
+                    },
+                    deps.clone(),
+                ));
+
+                vec![
+                    InteractionBuilder::with_interaction(assumption),
+                    query(Query::CreateMaterializedView {
+                        view: view.clone(),
+                        select: select.clone(),
+                    }),
+                    query(Query::Vacuum {
+                        dependencies: deps.clone(),
+                    }),
+                ]
+            }
             Property::Queries { queries } => queries
                 .clone()
                 .into_iter()
@@ -1887,6 +1932,39 @@ fn property_faulty_query<R: rand::Rng + ?Sized>(
     }
 }
 
+fn is_materialized_view_source_candidate(table: &Table) -> bool {
+    !table.name.contains('.') && !table.columns.is_empty()
+}
+
+fn property_materialized_view_vacuum_persistence<R: rand::Rng + ?Sized>(
+    rng: &mut R,
+    _query_distr: &QueryDistribution,
+    ctx: &impl GenerationContext,
+    _mvcc: bool,
+) -> Property {
+    let candidates = ctx
+        .tables()
+        .iter()
+        .filter(|table| is_materialized_view_source_candidate(table))
+        .collect::<Vec<_>>();
+    assert!(
+        !candidates.is_empty(),
+        "materialized-view VACUUM property requires a main database source table"
+    );
+    let table = *pick(&candidates, rng);
+    let column = pick(&table.columns, rng);
+
+    Property::MaterializedViewVacuumPersistence {
+        select: Select::simple(
+            table.name.clone(),
+            Predicate::eq(
+                Predicate::column(column.name.clone()),
+                Predicate::column(column.name.clone()),
+            ),
+        ),
+    }
+}
+
 type PropertyGenFunc<R, G> = fn(&mut R, &QueryDistribution, &G, bool) -> Property;
 
 impl PropertyDiscriminants {
@@ -1914,6 +1992,9 @@ impl PropertyDiscriminants {
             }
             PropertyDiscriminants::FsyncNoWait => property_fsync_no_wait,
             PropertyDiscriminants::FaultyQuery => property_faulty_query,
+            PropertyDiscriminants::MaterializedViewVacuumPersistence => {
+                property_materialized_view_vacuum_persistence
+            }
             PropertyDiscriminants::Queries => {
                 unreachable!("should not try to generate queries property")
             }
@@ -2033,6 +2114,22 @@ impl PropertyDiscriminants {
                     0
                 }
             }
+            PropertyDiscriminants::MaterializedViewVacuumPersistence => {
+                if env.opts.experimental_views
+                    && env.opts.experimental_vacuum
+                    && !env.profile.mvcc
+                    && !matches!(env.type_, SimulationType::Differential)
+                    && remaining.create > 0
+                    && ctx
+                        .tables()
+                        .iter()
+                        .any(is_materialized_view_source_candidate)
+                {
+                    1
+                } else {
+                    0
+                }
+            }
             PropertyDiscriminants::Queries => {
                 unreachable!("queries property should not be generated")
             }
@@ -2074,6 +2171,7 @@ impl PropertyDiscriminants {
             PropertyDiscriminants::UnionAllPreservesCardinality => QueryCapabilities::SELECT,
             PropertyDiscriminants::FsyncNoWait => QueryCapabilities::all(),
             PropertyDiscriminants::FaultyQuery => QueryCapabilities::all(),
+            PropertyDiscriminants::MaterializedViewVacuumPersistence => QueryCapabilities::CREATE,
             PropertyDiscriminants::Queries => panic!("queries property should not be generated"),
         }
     }

@@ -138,7 +138,7 @@ impl InteractionStats {
             Query::Select(_) => self.select_count += 1,
             Query::Insert(_) => self.insert_count += 1,
             Query::Delete(_) => self.delete_count += 1,
-            Query::Create(_) => self.create_count += 1,
+            Query::Create(_) | Query::CreateMaterializedView { .. } => self.create_count += 1,
             Query::Drop(_) => self.drop_count += 1,
             Query::Update(_) => self.update_count += 1,
             Query::CreateIndex(_) => self.create_index_count += 1,
@@ -152,6 +152,7 @@ impl InteractionStats {
             Query::DropIndex(_) => self.drop_index_count += 1,
             Query::Placeholder => {}
             Query::Pragma(_) => self.pragma_count += 1,
+            Query::Vacuum { .. } => {}
         }
     }
 }
