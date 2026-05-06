@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sql_generation::model::query::{Create, Insert, Select, predicate::Predicate, update::Update};
+use sql_generation::model::query::{Create, Insert, predicate::Predicate, update::Update};
 
-use crate::model::{Query, QueryDiscriminants};
+use crate::model::{Query, QueryDiscriminants, Select};
 
 /// Properties are representations of executable specifications
 /// about the database behavior.
